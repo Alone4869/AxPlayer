@@ -96,6 +96,23 @@ class CloudflareChallengeException extends TwitterParseException {
   final String host;
 }
 
+/// 此刻正在尝试的解析接口所处的阶段。
+enum TwitterParsePhase { trying, succeeded, failed }
+
+/// 解析接口的切换进度：界面据此显示"正在用哪个接口、换了哪个"。
+class TwitterParseUpdate {
+  const TwitterParseUpdate(this.source, this.phase, [this.detail = '']);
+
+  /// 接口短名，见 [TwitterParser.sourceFxTwitter] 等。
+  final String source;
+  final TwitterParsePhase phase;
+
+  /// 失败时的简短原因，例如"超时""无法连接""需要人机验证"。
+  final String detail;
+}
+
+typedef TwitterParseListener = void Function(TwitterParseUpdate update);
+
 class TwitterParser {
   TwitterParser({HttpClient? client}) : _client = client ?? HttpClient();
 
@@ -171,87 +188,129 @@ class TwitterParser {
     return length != null && length > 0 ? length : null;
   }
 
-  Future<TwitterVideoInfo> parse(String input) async {
+  /// 各解析接口的展示用短名。
+  static const String sourceFxTwitter = 'fxtwitter';
+  static const String sourceSaveTwitter = 'savetwitter';
+  static const String sourceSnapVid = 'snapvid';
+
+  /// 解析顺序。fxtwitter 数据最全放最前；vxtwitter 长期被 Cloudflare 403，
+  /// 不再占用一轮请求。snapvid / savetwitter 走 Sharing 站点的网页结果。
+  Future<TwitterVideoInfo> parse(
+    String input, {
+    TwitterParseListener? onProgress,
+  }) async {
     final tweetId = extractTweetId(input);
     if (tweetId == null) {
       throw const TwitterParseException('请输入有效的 Twitter/X 推文链接');
     }
     final sourceUrl = extractTweetUrl(input)!;
 
-    Object? firstError;
-    try {
-      final json = await _getJson(
-        Uri.parse('https://api.fxtwitter.com/status/$tweetId'),
-      );
-      return parseFxResponse(json, sourceUrl: sourceUrl);
-    } catch (error) {
-      firstError = error;
-    }
-
-    try {
-      final json = await _getJson(
-        Uri.parse('https://api.vxtwitter.com/status/$tweetId'),
-      );
-      return parseVxResponse(json, sourceUrl: sourceUrl);
-    } catch (_) {
-      // 备用接口也挂了，继续往下走网页解析
-    }
-
-    // fxtwitter / vxtwitter 都不可用（被墙、被限流或 Cloudflare 拦截）时，
-    // 退回分享站点的网页结果：snapvid / savetwitter 的 ajaxSearch 返回的就是
-    // 它们页面上展示的下载列表，能直接拿到缩略图、标题、时长和各档视频链接。
-    try {
-      return await _parseFromAjaxSearch(tweetId, sourceUrl);
-    } on CloudflareChallengeException {
-      // 让界面去拉起内嵌浏览器过验证，验证完换个 cookie 再重试
-      rethrow;
-    } catch (_) {
-      throw TwitterParseException(
-        firstError is TwitterParseException
-            ? firstError.message
-            : '无法连接解析服务，请检查网络后重试',
-      );
-    }
-  }
-
-  Future<TwitterVideoInfo> _parseFromAjaxSearch(
-    String tweetId,
-    String sourceUrl,
-  ) async {
-    Object? lastError;
-    CloudflareChallengeException? challenge;
-    for (final provider in const [
-      (
+    final saveTwitter = _ParseAttempt(
+      sourceSaveTwitter,
+      () => _parseViaAjax(
         endpoint: 'https://savetwitter.net/api/ajaxSearch',
         referer: 'https://savetwitter.net/zh-cn3',
+        tweetId: tweetId,
+        sourceUrl: sourceUrl,
       ),
-      (
+    );
+    final snapVid = _ParseAttempt(
+      sourceSnapVid,
+      () => _parseViaAjax(
         endpoint: 'https://snapvid.net/api/ajaxSearch',
         referer: 'https://snapvid.net/zh-cn1/twitter-downloader',
+        tweetId: tweetId,
+        sourceUrl: sourceUrl,
       ),
-    ]) {
+    );
+    final fxTwitter = _ParseAttempt(
+      sourceFxTwitter,
+      () => _parseViaFx(tweetId, sourceUrl),
+    );
+
+    // 验证过之后优先走已经拿到 cookie 的站点，别每次先白等主接口超时
+    final attempts = <_ParseAttempt>[
+      if (hasChallengeCookies('savetwitter.net')) saveTwitter,
+      if (hasChallengeCookies('snapvid.net')) snapVid,
+      fxTwitter,
+      if (!hasChallengeCookies('savetwitter.net')) saveTwitter,
+      if (!hasChallengeCookies('snapvid.net')) snapVid,
+    ];
+
+    Object? firstError;
+    CloudflareChallengeException? challenge;
+    for (final attempt in attempts) {
+      onProgress?.call(
+        TwitterParseUpdate(attempt.source, TwitterParsePhase.trying),
+      );
       try {
-        final result = await _requestSnapCdnProvider(
-          endpoint: provider.endpoint,
-          referer: provider.referer,
-          tweetUrl: sourceUrl,
+        final info = await attempt.run();
+        onProgress?.call(
+          TwitterParseUpdate(attempt.source, TwitterParsePhase.succeeded),
         );
-        return parseAjaxSearchResponse(
-          result,
-          tweetId: tweetId,
-          sourceUrl: sourceUrl,
-        );
+        return info;
       } on CloudflareChallengeException catch (error) {
+        onProgress?.call(
+          TwitterParseUpdate(
+            attempt.source,
+            TwitterParsePhase.failed,
+            '需要人机验证',
+          ),
+        );
         challenge ??= error;
-        lastError ??= error;
+        firstError ??= error;
       } catch (error) {
-        lastError ??= error;
+        onProgress?.call(
+          TwitterParseUpdate(
+            attempt.source,
+            TwitterParsePhase.failed,
+            _describeError(error),
+          ),
+        );
+        firstError ??= error;
       }
     }
     if (challenge != null) throw challenge;
-    throw lastError is TwitterParseException
-        ? lastError
-        : const TwitterParseException('解析站点暂时不可用，请稍后重试');
+    throw TwitterParseException(
+      firstError is TwitterParseException
+          ? firstError.message
+          : '无法连接解析服务，请检查网络后重试',
+    );
+  }
+
+  Future<TwitterVideoInfo> _parseViaFx(String tweetId, String sourceUrl) async {
+    final json = await _getJson(
+      Uri.parse('https://api.fxtwitter.com/status/$tweetId'),
+    );
+    return parseFxResponse(json, sourceUrl: sourceUrl);
+  }
+
+  Future<TwitterVideoInfo> _parseViaAjax({
+    required String endpoint,
+    required String referer,
+    required String tweetId,
+    required String sourceUrl,
+  }) async {
+    final result = await _requestSnapCdnProvider(
+      endpoint: endpoint,
+      referer: referer,
+      tweetUrl: sourceUrl,
+    );
+    return parseAjaxSearchResponse(
+      result,
+      tweetId: tweetId,
+      sourceUrl: sourceUrl,
+    );
+  }
+
+  static String _describeError(Object error) {
+    if (error is TimeoutException) return '超时';
+    if (error is SocketException) return '无法连接';
+    if (error is HandshakeException) return 'TLS 握手失败';
+    if (error is HttpException) return '连接中断';
+    if (error is FormatException) return '返回数据异常';
+    if (error is TwitterParseException) return error.message;
+    return '请求失败';
   }
 
   /// 解析 ajaxSearch 返回的 HTML 片段，和 snapvid / savetwitter 页面展示的内容同源。
@@ -409,7 +468,7 @@ class TwitterParser {
     final endpointUri = Uri.parse(endpoint);
     final request = await _client
         .postUrl(endpointUri)
-        .timeout(const Duration(seconds: 12));
+        .timeout(const Duration(seconds: 4));
     request.headers
       ..set(
         HttpHeaders.contentTypeHeader,
@@ -426,8 +485,11 @@ class TwitterParser {
     request.write(
       'q=${Uri.encodeQueryComponent(tweetUrl)}&lang=zh-cn&cftoken=',
     );
-    final response = await request.close().timeout(const Duration(seconds: 25));
-    final body = await utf8.decoder.bind(response).join();
+    final response = await request.close().timeout(const Duration(seconds: 12));
+    final body = await utf8.decoder
+        .bind(response)
+        .join()
+        .timeout(const Duration(seconds: 12));
     if (response.statusCode != HttpStatus.ok) {
       if (response.headers.value('cf-mitigated') == 'challenge' ||
           looksLikeChallenge(body)) {
@@ -497,12 +559,16 @@ class TwitterParser {
   Future<Map<String, dynamic>> _getJson(Uri uri) async {
     final request = await _client
         .getUrl(uri)
-        .timeout(const Duration(seconds: 12));
+        // 连接/请求要快失败：主接口连不上时不能干等十几秒，备用接口已经在等着了
+        .timeout(const Duration(seconds: 4));
     request.headers
       ..set(HttpHeaders.acceptHeader, 'application/json')
       ..set(HttpHeaders.userAgentHeader, defaultUserAgent);
-    final response = await request.close().timeout(const Duration(seconds: 20));
-    final body = await utf8.decoder.bind(response).join();
+    final response = await request.close().timeout(const Duration(seconds: 8));
+    final body = await utf8.decoder
+        .bind(response)
+        .join()
+        .timeout(const Duration(seconds: 8));
     if (response.statusCode != HttpStatus.ok) {
       throw TwitterParseException(
         response.statusCode == HttpStatus.notFound
@@ -672,4 +738,11 @@ class TwitterParser {
     String text => double.tryParse(text) ?? 0,
     _ => 0,
   };
+}
+
+class _ParseAttempt {
+  const _ParseAttempt(this.source, this.run);
+
+  final String source;
+  final Future<TwitterVideoInfo> Function() run;
 }

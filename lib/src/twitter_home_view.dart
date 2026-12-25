@@ -29,6 +29,11 @@ class _TwitterHomeViewState extends State<TwitterHomeView> {
   String? _lastParsedUrl;
   bool _loading = false;
   int _requestGeneration = 0;
+
+  /// 解析接口状态：当前在试哪个、最终采用了哪个、上一批失败原因。
+  String? _tryingSource;
+  String? _usedSource;
+  final List<String> _sourceFailures = [];
   TwitterDownloadRoute _downloadRoute =
       TwitterDownloadSettingsStore.instance.route.value;
 
@@ -67,6 +72,7 @@ class _TwitterHomeViewState extends State<TwitterHomeView> {
         _videoInfo = null;
         _error = null;
         _lastParsedUrl = null;
+        _resetSourceStatus();
       });
       return;
     }
@@ -88,7 +94,51 @@ class _TwitterHomeViewState extends State<TwitterHomeView> {
       _challenge = null;
       _lastParsedUrl = null;
       _loading = false;
+      _resetSourceStatus();
     });
+  }
+
+  void _resetSourceStatus() {
+    _tryingSource = null;
+    _usedSource = null;
+    _sourceFailures.clear();
+  }
+
+  void _onParseProgress(TwitterParseUpdate update) {
+    if (!mounted) return;
+    setState(() {
+      switch (update.phase) {
+        case TwitterParsePhase.trying:
+          _tryingSource = update.source;
+        case TwitterParsePhase.succeeded:
+          _usedSource = update.source;
+          _tryingSource = null;
+        case TwitterParsePhase.failed:
+          _sourceFailures.add(
+            update.detail.isEmpty
+                ? update.source
+                : '${update.source} ${update.detail}',
+          );
+      }
+    });
+  }
+
+  /// 解析按钮下方那行"当前解析接口"。
+  String? get _sourceStatus {
+    if (_loading) {
+      final current = _tryingSource;
+      if (current == null) return '正在选择解析接口…';
+      if (_sourceFailures.isEmpty) return '正在通过 $current 解析…';
+      return '已切换到 $current 解析…（${_sourceFailures.join('、')}）';
+    }
+    if (_usedSource != null) {
+      if (_sourceFailures.isEmpty) return '解析接口：$_usedSource';
+      return '解析接口：$_usedSource（${_sourceFailures.join('、')}，已切换）';
+    }
+    if (_sourceFailures.isNotEmpty) {
+      return '解析接口均不可用：${_sourceFailures.join('、')}';
+    }
+    return null;
   }
 
   Future<void> _parse([String? rawUrl, bool force = false]) async {
@@ -111,9 +161,13 @@ class _TwitterHomeViewState extends State<TwitterHomeView> {
       _error = null;
       _challenge = null;
       _videoInfo = null;
+      _resetSourceStatus();
     });
     try {
-      final info = await _parser.parse(normalized);
+      final info = await _parser.parse(
+        normalized,
+        onProgress: _onParseProgress,
+      );
       if (!mounted || generation != _requestGeneration) return;
       setState(() => _videoInfo = info);
     } catch (error) {
@@ -331,12 +385,13 @@ class _TwitterHomeViewState extends State<TwitterHomeView> {
               controller: _urlController,
               focusNode: _urlFocus,
               loading: _loading,
+              sourceStatus: _sourceStatus,
               onChanged: _onUrlChanged,
               onClear: _clearInput,
               onParse: () => _parse(null, true),
             ),
             const SizedBox(height: 18),
-            if (_loading) const _ParsingCard(),
+            if (_loading) _ParsingCard(source: _tryingSource),
             if (!_loading && _error != null)
               _ParseErrorCard(
                 message: _error!,
@@ -389,6 +444,7 @@ class _UrlInputCard extends StatelessWidget {
     required this.controller,
     required this.focusNode,
     required this.loading,
+    required this.sourceStatus,
     required this.onChanged,
     required this.onClear,
     required this.onParse,
@@ -397,6 +453,9 @@ class _UrlInputCard extends StatelessWidget {
   final TextEditingController controller;
   final FocusNode focusNode;
   final bool loading;
+
+  /// 解析接口状态文本；为空表示还没解析，显示默认说明。
+  final String? sourceStatus;
   final ValueChanged<String> onChanged;
   final VoidCallback onClear;
   final VoidCallback onParse;
@@ -446,31 +505,85 @@ class _UrlInputCard extends StatelessWidget {
             label: Text(loading ? '正在解析…' : '解析视频'),
           ),
           const SizedBox(height: 8),
-          Text(
-            '检测到有效链接后会自动解析',
-            textAlign: TextAlign.center,
-            style: Theme.of(context).textTheme.labelMedium?.copyWith(
-              color: Theme.of(context).colorScheme.onSurfaceVariant,
-            ),
-          ),
+          _SourceStatusLine(status: sourceStatus),
         ],
       ),
     );
   }
 }
 
-class _ParsingCard extends StatelessWidget {
-  const _ParsingCard();
+/// 按钮下方那行：解析时显示当前接口与切换情况，空闲时说明接口顺序。
+class _SourceStatusLine extends StatelessWidget {
+  const _SourceStatusLine({required this.status});
+
+  final String? status;
 
   @override
   Widget build(BuildContext context) {
-    return const AppSurface(
-      padding: EdgeInsets.all(22),
+    final colors = Theme.of(context).colorScheme;
+    final labelStyle = Theme.of(context).textTheme.labelMedium;
+    final active = status != null;
+    if (!active) {
+      return Column(
+        children: [
+          Text(
+            '检测到有效链接后会自动解析',
+            textAlign: TextAlign.center,
+            style: labelStyle?.copyWith(color: colors.onSurfaceVariant),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            '解析接口：fxtwitter → savetwitter → snapvid',
+            textAlign: TextAlign.center,
+            style: labelStyle?.copyWith(
+              color: colors.onSurfaceVariant.withValues(alpha: 0.78),
+              fontSize: 11,
+            ),
+          ),
+        ],
+      );
+    }
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        Icon(Icons.hub_outlined, size: 14, color: colors.primary),
+        const SizedBox(width: 5),
+        Flexible(
+          child: Text(
+            status!,
+            textAlign: TextAlign.center,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: labelStyle?.copyWith(
+              color: colors.primary,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _ParsingCard extends StatelessWidget {
+  const _ParsingCard({this.source});
+
+  /// 正在尝试的解析接口。
+  final String? source;
+
+  @override
+  Widget build(BuildContext context) {
+    return AppSurface(
+      padding: const EdgeInsets.all(22),
       child: Row(
         children: [
-          CircularProgressIndicator(),
-          SizedBox(width: 18),
-          Expanded(child: Text('正在获取推文信息和可用画质…')),
+          const CircularProgressIndicator(),
+          const SizedBox(width: 18),
+          Expanded(
+            child: Text(
+              source == null ? '正在获取推文信息和可用画质…' : '正在通过 $source 获取推文信息…',
+            ),
+          ),
         ],
       ),
     );

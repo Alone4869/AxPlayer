@@ -5,7 +5,26 @@ import 'package:axplayer/src/twitter_parser.dart';
 
 class _ChallengeParser extends TwitterParser {
   @override
-  Future<TwitterVideoInfo> parse(String input) async {
+  Future<TwitterVideoInfo> parse(
+    String input, {
+    TwitterParseListener? onProgress,
+  }) async {
+    onProgress?.call(
+      const TwitterParseUpdate('fxtwitter', TwitterParsePhase.trying),
+    );
+    onProgress?.call(
+      const TwitterParseUpdate('fxtwitter', TwitterParsePhase.failed, '超时'),
+    );
+    onProgress?.call(
+      const TwitterParseUpdate('savetwitter', TwitterParsePhase.trying),
+    );
+    onProgress?.call(
+      const TwitterParseUpdate(
+        'savetwitter',
+        TwitterParsePhase.failed,
+        '需要人机验证',
+      ),
+    );
     throw const CloudflareChallengeException(
       '解析站点要求完成人机验证',
       siteUrl: 'https://savetwitter.net/zh-cn3',
@@ -43,6 +62,10 @@ void main() {
 
     expect(find.text('解析站点要求完成人机验证'), findsOneWidget);
     expect(find.text('去完成验证'), findsOneWidget);
+    expect(
+      find.textContaining('fxtwitter 超时、savetwitter 需要人机验证'),
+      findsOneWidget,
+    );
     expect(tester.takeException(), isNull);
   });
 }
