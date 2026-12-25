@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented here. Versions follow Semantic Versioning; the `+N` suffix in `pubspec.yaml` is the monotonically increasing Android build number.
 
+## 2.0.2 - 2026-12-25
+
+- Restore X/Twitter parsing when the JSON APIs are unreachable: fall back to the `ajaxSearch` results of savetwitter and snapvid, which carry the thumbnail, tweet text, length and every MP4 variant, and accept the `/i/web/status/` and `/statuses/` link shapes.
+- Let the user clear a Cloudflare challenge inside the app: a challenged parse offers 去完成验证, runs the challenge page in an in-app WebView with the same user agent, and retries with the resulting cookies. The same flow covers the SnapCDN relay lookup.
+- Treat Cloudflare challenges from the JSON API (fxtwitter) the same way instead of reporting them as a generic error status.
+- Show which parse source is currently being asked, or was switched to, under the parse button, and shorten per-endpoint timeouts so a failing endpoint no longer stalls the fallback.
+- Drop the long-dead vxtwitter endpoint from the parse chain.
+- Give debug builds their own `applicationId` suffix (`.debug`) and launcher label so they can be installed alongside the release from GitHub.
+
 ## 2.0.1 - 2026-11-25
 
 - Add a `本地文件夹` server type: pick a folder through the system picker and browse every video inside it, subdirectories included. The folder is scanned directly rather than through MediaStore, so whatever was picked is what gets listed.
