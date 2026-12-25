@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:axplayer/src/twitter_home_view.dart';
 import 'package:axplayer/src/twitter_parser.dart';
+import 'package:axplayer/src/twitter_parse_settings.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 class _ChallengeParser extends TwitterParser {
   @override
@@ -66,6 +68,19 @@ void main() {
       find.textContaining('fxtwitter 超时、savetwitter 需要人机验证'),
       findsOneWidget,
     );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('idle hint follows the configured parse order', (tester) async {
+    SharedPreferences.setMockInitialValues({
+      'twitter.parseOrder': ['snapvid', 'fxtwitter', 'savetwitter'],
+    });
+    await TwitterParseSettingsStore.instance.load();
+
+    await tester.pumpWidget(const MaterialApp(home: TwitterHomeView()));
+    await tester.pumpAndSettle();
+
+    expect(find.text('解析接口：snapvid → fxtwitter → savetwitter'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 }

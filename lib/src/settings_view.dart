@@ -7,6 +7,8 @@ import 'smb_settings.dart';
 import 'smb_upload.dart';
 import 'theme_settings.dart';
 import 'twitter_download_settings.dart';
+import 'twitter_parse_order_page.dart';
+import 'twitter_parse_settings.dart';
 
 class SettingsView extends StatefulWidget {
   const SettingsView({super.key});
@@ -17,6 +19,7 @@ class SettingsView extends StatefulWidget {
 
 class _SettingsViewState extends State<SettingsView> {
   SmbConfig? _smbConfig;
+  List<TwitterParseSource> _parseOrder = defaultTwitterParseOrder;
 
   @override
   void initState() {
@@ -26,8 +29,12 @@ class _SettingsViewState extends State<SettingsView> {
 
   Future<void> _reload() async {
     final config = await SmbSettingsStore.instance.load();
+    final order = await TwitterParseSettingsStore.instance.load();
     if (mounted) {
-      setState(() => _smbConfig = config);
+      setState(() {
+        _smbConfig = config;
+        _parseOrder = order;
+      });
     }
   }
 
@@ -55,6 +62,24 @@ class _SettingsViewState extends State<SettingsView> {
                       builder: (_) => const DownloadSettingsPage(),
                     ),
                   ),
+                ),
+                const Divider(indent: 64),
+                ListTile(
+                  leading: const _SettingsIcon(Icons.swap_vert_rounded),
+                  title: const Text('解析接口顺序'),
+                  subtitle: Text(
+                    '当前：${_parseOrder.map((source) => source.id).join(' → ')}',
+                  ),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: () async {
+                    await Navigator.push<void>(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) => const TwitterParseOrderPage(),
+                      ),
+                    );
+                    _reload();
+                  },
                 ),
                 const Divider(indent: 64),
                 ListTile(

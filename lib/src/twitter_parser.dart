@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'twitter_parse_settings.dart';
+
 class TwitterVideoVariant {
   const TwitterVideoVariant({
     required this.url,
@@ -103,7 +105,7 @@ enum TwitterParsePhase { trying, succeeded, failed }
 class TwitterParseUpdate {
   const TwitterParseUpdate(this.source, this.phase, [this.detail = '']);
 
-  /// 接口短名，见 [TwitterParser.sourceFxTwitter] 等。
+  /// 接口短名，见 [TwitterParseSource.id]。
   final String source;
   final TwitterParsePhase phase;
 
@@ -114,9 +116,13 @@ class TwitterParseUpdate {
 typedef TwitterParseListener = void Function(TwitterParseUpdate update);
 
 class TwitterParser {
-  TwitterParser({HttpClient? client}) : _client = client ?? HttpClient();
+  TwitterParser({HttpClient? client, this.sourceOrder})
+    : _client = client ?? HttpClient();
 
   final HttpClient _client;
+
+  /// 读取用户设置的解析顺序；每次解析时现取，设置改动无需重建解析器。
+  final List<TwitterParseSource> Function()? sourceOrder;
 
   /// 访问分享站点用的 UA。WebView 也必须用这串：`cf_clearance` 是按 UA 签发的，
   /// 换了 UA 验证就白过了。
@@ -188,13 +194,9 @@ class TwitterParser {
     return length != null && length > 0 ? length : null;
   }
 
-  /// 各解析接口的展示用短名。
-  static const String sourceFxTwitter = 'fxtwitter';
-  static const String sourceSaveTwitter = 'savetwitter';
-  static const String sourceSnapVid = 'snapvid';
-
-  /// 解析顺序。fxtwitter 数据最全放最前；vxtwitter 长期被 Cloudflare 403，
-  /// 不再占用一轮请求。snapvid / savetwitter 走 Sharing 站点的网页结果。
+  /// 按 [_sourceOrder] 给出的顺序依次尝试各解析接口，默认
+  /// fxtwitter → savetwitter → snapvid。vxtwitter 长期被 Cloudflare 403，
+  /// 不在链里。
   Future<TwitterVideoInfo> parse(
     String input, {
     TwitterParseListener? onProgress,
@@ -205,36 +207,31 @@ class TwitterParser {
     }
     final sourceUrl = extractTweetUrl(input)!;
 
-    final saveTwitter = _ParseAttempt(
-      sourceSaveTwitter,
-      () => _parseViaAjax(
-        endpoint: 'https://savetwitter.net/api/ajaxSearch',
-        referer: 'https://savetwitter.net/zh-cn3',
-        tweetId: tweetId,
-        sourceUrl: sourceUrl,
-      ),
-    );
-    final snapVid = _ParseAttempt(
-      sourceSnapVid,
-      () => _parseViaAjax(
-        endpoint: 'https://snapvid.net/api/ajaxSearch',
-        referer: 'https://snapvid.net/zh-cn1/twitter-downloader',
-        tweetId: tweetId,
-        sourceUrl: sourceUrl,
-      ),
-    );
-    final fxTwitter = _ParseAttempt(
-      sourceFxTwitter,
-      () => _parseViaFx(tweetId, sourceUrl),
+    _ParseAttempt attemptFor(TwitterParseSource source) => _ParseAttempt(
+      source.id,
+      () => switch (source) {
+        TwitterParseSource.fxTwitter => _parseViaFx(tweetId, sourceUrl),
+        TwitterParseSource.saveTwitter => _parseViaAjax(
+          source: source,
+          tweetId: tweetId,
+          sourceUrl: sourceUrl,
+        ),
+        TwitterParseSource.snapVid => _parseViaAjax(
+          source: source,
+          tweetId: tweetId,
+          sourceUrl: sourceUrl,
+        ),
+      },
     );
 
-    // 验证过之后优先走已经拿到 cookie 的站点，别每次先白等主接口超时
+    final order = _effectiveOrder();
     final attempts = <_ParseAttempt>[
-      if (hasChallengeCookies('savetwitter.net')) saveTwitter,
-      if (hasChallengeCookies('snapvid.net')) snapVid,
-      fxTwitter,
-      if (!hasChallengeCookies('savetwitter.net')) saveTwitter,
-      if (!hasChallengeCookies('snapvid.net')) snapVid,
+      // 本次会话刚过验证（已有 cookie）的站点排前面：验证完重试时别再先等
+      // 排在前面的接口超时。其余严格按用户设置的顺序。
+      for (final source in order)
+        if (hasChallengeCookies(source.host)) attemptFor(source),
+      for (final source in order)
+        if (!hasChallengeCookies(source.host)) attemptFor(source),
     ];
 
     Object? firstError;
@@ -285,12 +282,19 @@ class TwitterParser {
     return parseFxResponse(json, sourceUrl: sourceUrl);
   }
 
+  List<TwitterParseSource> _effectiveOrder() =>
+      normalizeTwitterParseOrder(sourceOrder?.call());
+
   Future<TwitterVideoInfo> _parseViaAjax({
-    required String endpoint,
-    required String referer,
+    required TwitterParseSource source,
     required String tweetId,
     required String sourceUrl,
   }) async {
+    final endpoint = source.searchEndpoint;
+    final referer = source.siteUrl;
+    if (endpoint == null || referer == null) {
+      throw TwitterParseException('${source.title} 不支持网页解析');
+    }
     final result = await _requestSnapCdnProvider(
       endpoint: endpoint,
       referer: referer,
@@ -428,20 +432,15 @@ class TwitterParser {
   }) async {
     Object? firstError;
     CloudflareChallengeException? challenge;
-    for (final provider in const [
-      (
-        endpoint: 'https://savetwitter.net/api/ajaxSearch',
-        referer: 'https://savetwitter.net/zh-cn3',
-      ),
-      (
-        endpoint: 'https://snapvid.net/api/ajaxSearch',
-        referer: 'https://snapvid.net/zh-cn1/twitter-downloader',
-      ),
-    ]) {
+    for (final source in _effectiveOrder()) {
+      final endpoint = source.searchEndpoint;
+      final referer = source.siteUrl;
+      // fxtwitter 只提供 JSON 解析结果，不提供 SnapCDN 中转。
+      if (endpoint == null || referer == null) continue;
       try {
         final result = await _requestSnapCdnProvider(
-          endpoint: provider.endpoint,
-          referer: provider.referer,
+          endpoint: endpoint,
+          referer: referer,
           tweetUrl: tweetUrl,
         );
         return parseSnapCdnResponse(result, directUrl: directUrl);

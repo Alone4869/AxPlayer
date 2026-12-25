@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:axplayer/src/twitter_parser.dart';
+import 'package:axplayer/src/twitter_parse_settings.dart';
 
 void main() {
   test('extracts and normalizes an X status URL from shared text', () {
@@ -232,6 +233,82 @@ void main() {
     expect(client.cookieHeaders.first, contains('cf_clearance=ok'));
     parser.close();
   });
+
+  test('follows the configured parse order', () async {
+    final client = _FakeHttpClient((method, uri, headers) {
+      if (method == 'POST' && uri.host == 'savetwitter.net') {
+        return _FakeResponse(
+          200,
+          jsonEncode({'status': 'ok', 'data': _ajaxHtml()}),
+          _FakeHeaders(),
+        );
+      }
+      return _FakeResponse(403, 'forbidden', _FakeHeaders());
+    });
+    final parser = TwitterParser(
+      client: client,
+      sourceOrder: () => const [
+        TwitterParseSource.saveTwitter,
+        TwitterParseSource.snapVid,
+        TwitterParseSource.fxTwitter,
+      ],
+    );
+
+    final info = await parser.parse(
+      'https://x.com/example/status/1790637656616943991',
+    );
+
+    expect(info.media, hasLength(1));
+    expect(client.urls.map((uri) => uri.host), ['savetwitter.net']);
+    parser.close();
+  });
+
+  test('puts a verified source first within the configured order', () async {
+    final client = _FakeHttpClient((method, uri, headers) {
+      final cookie = headers.value(HttpHeaders.cookieHeader) ?? '';
+      if (method == 'GET' && cookie.contains('cf_clearance=ok')) {
+        return _FakeResponse(200, jsonEncode(_fxPayload()), _FakeHeaders());
+      }
+      return _FakeResponse(403, 'forbidden', _FakeHeaders());
+    });
+    final parser = TwitterParser(
+      client: client,
+      sourceOrder: () => const [
+        TwitterParseSource.saveTwitter,
+        TwitterParseSource.fxTwitter,
+        TwitterParseSource.snapVid,
+      ],
+    );
+    parser.applyChallengeCookies(
+      host: 'api.fxtwitter.com',
+      cookieHeader: 'cf_clearance=ok',
+    );
+
+    final info = await parser.parse(
+      'https://x.com/example/status/1790637656616943991',
+    );
+
+    expect(info.media.single.variants, hasLength(1));
+    expect(client.urls.first.host, 'api.fxtwitter.com');
+    parser.close();
+  });
+}
+
+String _ajaxHtml() {
+  String token(String directUrl, String filename) {
+    final payload = base64Url
+        .encode(
+          utf8.encode(jsonEncode({'url': directUrl, 'filename': filename})),
+        )
+        .replaceAll('=', '');
+    return 'header.$payload.signature';
+  }
+
+  final link =
+      'https://dl.snapcdn.app/get?token=${token('https://video.twimg.com/vid/avc1/728x720/high.mp4?tag=14', 'SaveTwitter.Net_high_(720p).mp4')}';
+  return '<div class="tw-video"><div class="tw-right">'
+      '<p><a href="$link">下载 MP4 (720p)</a></p>'
+      '</div><h3>Hello</h3><p>0:15</p></div>';
 }
 
 Map<String, dynamic> _fxPayload() => {

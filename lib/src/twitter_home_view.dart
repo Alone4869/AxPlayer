@@ -7,6 +7,7 @@ import 'download_bridge.dart';
 import 'glass_surface.dart';
 import 'twitter_download_settings.dart';
 import 'twitter_parser.dart';
+import 'twitter_parse_settings.dart';
 
 class TwitterHomeView extends StatefulWidget {
   const TwitterHomeView({super.key, this.parser});
@@ -21,7 +22,11 @@ class TwitterHomeView extends StatefulWidget {
 class _TwitterHomeViewState extends State<TwitterHomeView> {
   final _urlController = TextEditingController();
   final _urlFocus = FocusNode();
-  late final _parser = widget.parser ?? TwitterParser();
+  late final _parser =
+      widget.parser ??
+      TwitterParser(
+        sourceOrder: () => TwitterParseSettingsStore.instance.order.value,
+      );
   Timer? _autoParseTimer;
   TwitterVideoInfo? _videoInfo;
   String? _error;
@@ -43,7 +48,9 @@ class _TwitterHomeViewState extends State<TwitterHomeView> {
     TwitterDownloadSettingsStore.instance.route.addListener(
       _onDownloadRouteChanged,
     );
+    TwitterParseSettingsStore.instance.order.addListener(_onParseOrderChanged);
     unawaited(TwitterDownloadSettingsStore.instance.load());
+    unawaited(TwitterParseSettingsStore.instance.load());
   }
 
   void _onDownloadRouteChanged() {
@@ -53,11 +60,19 @@ class _TwitterHomeViewState extends State<TwitterHomeView> {
     });
   }
 
+  void _onParseOrderChanged() {
+    if (!mounted) return;
+    setState(() {});
+  }
+
   @override
   void dispose() {
     _autoParseTimer?.cancel();
     TwitterDownloadSettingsStore.instance.route.removeListener(
       _onDownloadRouteChanged,
+    );
+    TwitterParseSettingsStore.instance.order.removeListener(
+      _onParseOrderChanged,
     );
     _parser.close();
     _urlController.dispose();
@@ -386,6 +401,7 @@ class _TwitterHomeViewState extends State<TwitterHomeView> {
               focusNode: _urlFocus,
               loading: _loading,
               sourceStatus: _sourceStatus,
+              parseOrder: TwitterParseSettingsStore.instance.order.value,
               onChanged: _onUrlChanged,
               onClear: _clearInput,
               onParse: () => _parse(null, true),
@@ -445,6 +461,7 @@ class _UrlInputCard extends StatelessWidget {
     required this.focusNode,
     required this.loading,
     required this.sourceStatus,
+    required this.parseOrder,
     required this.onChanged,
     required this.onClear,
     required this.onParse,
@@ -456,6 +473,9 @@ class _UrlInputCard extends StatelessWidget {
 
   /// 解析接口状态文本；为空表示还没解析，显示默认说明。
   final String? sourceStatus;
+
+  /// 当前设置里配置的解析接口顺序，空闲时提示用。
+  final List<TwitterParseSource> parseOrder;
   final ValueChanged<String> onChanged;
   final VoidCallback onClear;
   final VoidCallback onParse;
@@ -505,7 +525,7 @@ class _UrlInputCard extends StatelessWidget {
             label: Text(loading ? '正在解析…' : '解析视频'),
           ),
           const SizedBox(height: 8),
-          _SourceStatusLine(status: sourceStatus),
+          _SourceStatusLine(status: sourceStatus, parseOrder: parseOrder),
         ],
       ),
     );
@@ -514,9 +534,12 @@ class _UrlInputCard extends StatelessWidget {
 
 /// 按钮下方那行：解析时显示当前接口与切换情况，空闲时说明接口顺序。
 class _SourceStatusLine extends StatelessWidget {
-  const _SourceStatusLine({required this.status});
+  const _SourceStatusLine({required this.status, required this.parseOrder});
 
   final String? status;
+
+  /// 设置里配置的解析顺序；空闲时按它提示。
+  final List<TwitterParseSource> parseOrder;
 
   @override
   Widget build(BuildContext context) {
@@ -524,6 +547,7 @@ class _SourceStatusLine extends StatelessWidget {
     final labelStyle = Theme.of(context).textTheme.labelMedium;
     final active = status != null;
     if (!active) {
+      final orderLabel = parseOrder.map((source) => source.id).join(' → ');
       return Column(
         children: [
           Text(
@@ -533,7 +557,7 @@ class _SourceStatusLine extends StatelessWidget {
           ),
           const SizedBox(height: 4),
           Text(
-            '解析接口：fxtwitter → savetwitter → snapvid',
+            '解析接口：$orderLabel',
             textAlign: TextAlign.center,
             style: labelStyle?.copyWith(
               color: colors.onSurfaceVariant.withValues(alpha: 0.78),
