@@ -87,6 +87,62 @@ void main() {
     );
   });
 
+  test('accepts the i/web and statuses link shapes', () {
+    expect(
+      TwitterParser.extractTweetId(
+        'https://x.com/i/web/status/1790637656616943991?s=46',
+      ),
+      '1790637656616943991',
+    );
+    expect(
+      TwitterParser.extractTweetId(
+        'https://twitter.com/statuses/1790637656616943991',
+      ),
+      '1790637656616943991',
+    );
+    expect(
+      TwitterParser.extractTweetId('https://x.com/user/status/123/video/1'),
+      '123',
+    );
+  });
+
+  test('parses the ajaxSearch HTML when the JSON APIs are unreachable', () {
+    String token(String directUrl, String filename) {
+      final payload = base64Url
+          .encode(
+            utf8.encode(jsonEncode({'url': directUrl, 'filename': filename})),
+          )
+          .replaceAll('=', '');
+      return 'header.$payload.signature';
+    }
+
+    final html =
+        '<div class="tw-video"><div class="tw-left"><div class="thumbnail">'
+        '<img src="https://pbs.twimg.com/thumb.jpg"></div></div>'
+        '<div class="tw-right"><div class="dl-action">'
+        '<p><a href="https://dl.snapcdn.app/get?token=${token('https://video.twimg.com/vid/avc1/728x720/high.mp4?tag=14', 'SaveTwitter.Net_high_(720p).mp4')}" class="tw-button-dl">下载 MP4 (720p)</a></p>'
+        '<p><a href="https://dl.snapcdn.app/get?token=${token('https://video.twimg.com/vid/avc1/272x270/low.mp4?tag=14', 'SaveTwitter.Net_low_(270p).mp4')}" class="tw-button-dl">下载 MP4 (270p)</a></p>'
+        '<p><a href="https://dl.snapcdn.app/get?token=${token('https://pbs.twimg.com/thumb.jpg', 'SaveTwitter.Net_thumb.jpg')}" class="tw-button-dl">下载图片</a></p>'
+        '</div></div><div class="tw-middle"><div class="content">'
+        '<h3>Hello &amp; welcome</h3><p>0:15</p></div></div></div>';
+
+    final info = TwitterParser.parseAjaxSearchResponse(
+      {'status': 'ok', 'data': html},
+      tweetId: '1790637656616943991',
+      sourceUrl: 'https://x.com/i/status/1790637656616943991',
+    );
+
+    expect(info.text, 'Hello & welcome');
+    expect(info.media, hasLength(1));
+    final media = info.media.single;
+    expect(media.thumbnailUrl, 'https://pbs.twimg.com/thumb.jpg');
+    expect(media.durationSeconds, 15);
+    expect(media.variants, hasLength(2));
+    expect(media.variants.first.height, 720);
+    expect(media.variants.first.qualityLabel, '720p');
+    expect(media.variants.last.height, 270);
+  });
+
   test('reads the real file length from a partial response', () {
     expect(TwitterParser.contentLengthFromRange('bytes 0-0/1404023'), 1404023);
     expect(TwitterParser.contentLengthFromRange('bytes */*'), isNull);

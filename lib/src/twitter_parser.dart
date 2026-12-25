@@ -87,7 +87,7 @@ class TwitterParser {
   final HttpClient _client;
 
   static final RegExp _tweetPattern = RegExp(
-    r'(?:https?://)?(?:www\.|mobile\.)?(?:x|twitter)\.com/[^\s/]+/status/(\d+)',
+    r'(?:https?://)?(?:www\.|mobile\.|m\.)?(?:x|twitter)\.com/(?:[^\s/]+/)*?status(?:es)?/(\d+)',
     caseSensitive: false,
   );
 
@@ -154,12 +154,165 @@ class TwitterParser {
       );
       return parseVxResponse(json, sourceUrl: sourceUrl);
     } catch (_) {
+      // 备用接口也挂了，继续往下走网页解析
+    }
+
+    // fxtwitter / vxtwitter 都不可用（被墙、被限流或 Cloudflare 拦截）时，
+    // 退回分享站点的网页结果：snapvid / savetwitter 的 ajaxSearch 返回的就是
+    // 它们页面上展示的下载列表，能直接拿到缩略图、标题、时长和各档视频链接。
+    try {
+      return await _parseFromAjaxSearch(tweetId, sourceUrl);
+    } catch (_) {
       throw TwitterParseException(
         firstError is TwitterParseException
             ? firstError.message
-            : '暂时无法解析该推文，请确认推文公开且包含视频',
+            : '无法连接解析服务，请检查网络后重试',
       );
     }
+  }
+
+  Future<TwitterVideoInfo> _parseFromAjaxSearch(
+    String tweetId,
+    String sourceUrl,
+  ) async {
+    Object? lastError;
+    for (final provider in const [
+      (
+        endpoint: 'https://savetwitter.net/api/ajaxSearch',
+        referer: 'https://savetwitter.net/zh-cn3',
+      ),
+      (
+        endpoint: 'https://snapvid.net/api/ajaxSearch',
+        referer: 'https://snapvid.net/zh-cn1/twitter-downloader',
+      ),
+    ]) {
+      try {
+        final result = await _requestSnapCdnProvider(
+          endpoint: provider.endpoint,
+          referer: provider.referer,
+          tweetUrl: sourceUrl,
+        );
+        return parseAjaxSearchResponse(
+          result,
+          tweetId: tweetId,
+          sourceUrl: sourceUrl,
+        );
+      } catch (error) {
+        lastError ??= error;
+      }
+    }
+    throw lastError is TwitterParseException
+        ? lastError
+        : const TwitterParseException('解析站点暂时不可用，请稍后重试');
+  }
+
+  /// 解析 ajaxSearch 返回的 HTML 片段，和 snapvid / savetwitter 页面展示的内容同源。
+  static TwitterVideoInfo parseAjaxSearchResponse(
+    Map<String, dynamic> root, {
+    required String tweetId,
+    required String sourceUrl,
+  }) {
+    final html = root['data'];
+    if (root['status'] != 'ok' || html is! String || html.trim().isEmpty) {
+      throw const TwitterParseException('解析站点没有返回该推文的内容');
+    }
+    final blocks = html.split(RegExp(r'<div[^>]+class="tw-video"'));
+    final sections = blocks.length > 1 ? blocks.skip(1) : [html];
+
+    final media = <TwitterVideoMedia>[];
+    var text = '';
+    for (final section in sections) {
+      final variants = _variantsFromRelayLinks(section);
+      if (variants.isEmpty) continue;
+      if (text.isEmpty) {
+        text = _htmlText(
+          RegExp(r'<h3[^>]*>([\s\S]*?)</h3>').firstMatch(section)?.group(1),
+        );
+      }
+      media.add(
+        TwitterVideoMedia(
+          id: '${media.length + 1}',
+          thumbnailUrl:
+              RegExp(r'<img[^>]+src="([^"]+)"').firstMatch(section)?.group(1) ??
+              '',
+          durationSeconds: _parseClockSeconds(
+            RegExp(
+              r'<p>\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*</p>',
+            ).firstMatch(section)?.group(1),
+          ),
+          variants: variants,
+        ),
+      );
+    }
+    if (media.isEmpty) {
+      throw const TwitterParseException('该推文中没有可下载的视频');
+    }
+    return TwitterVideoInfo(
+      tweetId: tweetId,
+      tweetUrl: sourceUrl,
+      authorName: 'X 用户',
+      authorUsername: '',
+      avatarUrl: '',
+      text: text,
+      media: media,
+    );
+  }
+
+  static List<TwitterVideoVariant> _variantsFromRelayLinks(String html) {
+    final result = <TwitterVideoVariant>[];
+    final seen = <String>{};
+    final links = RegExp(
+      r'href="(https://dl\.snapcdn\.app/get\?token=[^"]+)"',
+      caseSensitive: false,
+    ).allMatches(html);
+    for (final match in links) {
+      final relayUrl = match.group(1)!.replaceAll('&amp;', '&');
+      final token = Uri.tryParse(relayUrl)?.queryParameters['token'];
+      final payload = _snapCdnPayload(token);
+      final source = payload?['url'] as String?;
+      // 图片和 m3u8 跳过，应用只下 mp4
+      if (source == null || !source.contains('.mp4')) continue;
+      if (!seen.add(source)) continue;
+      final filename = '${payload?['filename'] ?? ''}';
+      final resolution = RegExp(r'/(\d+)x(\d+)/').firstMatch(source);
+      final heightFromName = RegExp(
+        r'\((\d{3,4})p\)',
+      ).firstMatch(filename)?.group(1);
+      result.add(
+        TwitterVideoVariant(
+          url: source,
+          bitrate: 0,
+          width: int.tryParse(resolution?.group(1) ?? '') ?? 0,
+          height:
+              int.tryParse(resolution?.group(2) ?? heightFromName ?? '') ?? 0,
+        ),
+      );
+    }
+    result.sort((a, b) => b.height.compareTo(a.height));
+    return result;
+  }
+
+  static String _htmlText(String? raw) {
+    if (raw == null) return '';
+    return raw
+        .replaceAll(RegExp(r'<[^>]+>'), ' ')
+        .replaceAll('&amp;', '&')
+        .replaceAll('&#39;', "'")
+        .replaceAll('&quot;', '"')
+        .replaceAll('&lt;', '<')
+        .replaceAll('&gt;', '>')
+        .replaceAll('&nbsp;', ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+  }
+
+  static double _parseClockSeconds(String? text) {
+    if (text == null) return 0;
+    var total = 0;
+    for (final part in text.split(':')) {
+      total = total * 60 + (int.tryParse(part.trim()) ?? 0);
+    }
+    return total.toDouble();
   }
 
   Future<String> resolveSnapCdnDownloadUrl({
@@ -260,15 +413,19 @@ class TwitterParser {
     throw const TwitterParseException('中转服务没有返回该画质的下载链接');
   }
 
-  static String? _snapCdnSourceUrl(String? token) {
+  static String? _snapCdnSourceUrl(String? token) =>
+      _snapCdnPayload(token)?['url'] as String?;
+
+  /// SnapCDN 的 token 是 `header.base64payload.signature`，base64 里是原始直链和文件名。
+  static Map<String, dynamic>? _snapCdnPayload(String? token) {
     if (token == null) return null;
     final parts = token.split('.');
     if (parts.length < 2) return null;
     try {
-      final payload = jsonDecode(
+      final decoded = jsonDecode(
         utf8.decode(base64Url.decode(base64Url.normalize(parts[1]))),
       );
-      return payload is Map<String, dynamic> ? payload['url'] as String? : null;
+      return decoded is Map<String, dynamic> ? decoded : null;
     } catch (_) {
       return null;
     }
