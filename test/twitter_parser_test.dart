@@ -143,6 +143,31 @@ void main() {
     expect(media.variants.last.height, 270);
   });
 
+  test('detects a Cloudflare challenge page', () {
+    expect(
+      TwitterParser.looksLikeChallenge(
+        '<!DOCTYPE html><html><head><title>Just a moment...</title></head>'
+        '<body><div id="challenge-platform"></div></body></html>',
+      ),
+      isTrue,
+    );
+    expect(
+      TwitterParser.looksLikeChallenge('{"status":"ok","data":"<div>"}'),
+      isFalse,
+    );
+  });
+
+  test('keeps challenge cookies per host', () {
+    final parser = TwitterParser();
+    parser.applyChallengeCookies(
+      host: 'SaveTwitter.net',
+      cookieHeader: 'cf_clearance=abc',
+    );
+    expect(parser.hasChallengeCookies('savetwitter.net'), isTrue);
+    expect(parser.hasChallengeCookies('snapvid.net'), isFalse);
+    parser.close();
+  });
+
   test('reads the real file length from a partial response', () {
     expect(TwitterParser.contentLengthFromRange('bytes 0-0/1404023'), 1404023);
     expect(TwitterParser.contentLengthFromRange('bytes */*'), isNull);

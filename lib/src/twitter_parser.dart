@@ -81,10 +81,53 @@ class TwitterParseException implements Exception {
   String toString() => message;
 }
 
+/// 分享站点挂了 Cloudflare 人机验证。
+///
+/// [siteUrl] 是给用户打开的验证页，[host] 是拿到的 cookie 归属的域名。
+/// 这两个站点在浏览器里能过验证，在应用里需要借助内嵌 WebView 过一次。
+class CloudflareChallengeException extends TwitterParseException {
+  const CloudflareChallengeException(
+    super.message, {
+    required this.siteUrl,
+    required this.host,
+  });
+
+  final String siteUrl;
+  final String host;
+}
+
 class TwitterParser {
   TwitterParser({HttpClient? client}) : _client = client ?? HttpClient();
 
   final HttpClient _client;
+
+  /// 访问分享站点用的 UA。WebView 也必须用这串：`cf_clearance` 是按 UA 签发的，
+  /// 换了 UA 验证就白过了。
+  static const String defaultUserAgent =
+      'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126 Mobile Safari/537.36';
+
+  /// 用户在 WebView 里过完验证后拿到的 cookie，按域名存着复用。
+  final Map<String, String> _cookiesByHost = {};
+
+  void applyChallengeCookies({
+    required String host,
+    required String cookieHeader,
+  }) {
+    if (cookieHeader.isEmpty) return;
+    _cookiesByHost[host.toLowerCase()] = cookieHeader;
+  }
+
+  bool hasChallengeCookies(String host) =>
+      (_cookiesByHost[host.toLowerCase()] ?? '').isNotEmpty;
+
+  static bool looksLikeChallenge(String body) {
+    final lower = body.toLowerCase();
+    return lower.contains('<title>just a moment...</title>') ||
+        lower.contains('cf-challenge') ||
+        lower.contains('cf_chl') ||
+        lower.contains('challenge-platform') ||
+        lower.contains('turnstile');
+  }
 
   static final RegExp _tweetPattern = RegExp(
     r'(?:https?://)?(?:www\.|mobile\.|m\.)?(?:x|twitter)\.com/(?:[^\s/]+/)*?status(?:es)?/(\d+)',
@@ -108,10 +151,7 @@ class TwitterParser {
       ..persistentConnection = false
       ..headers.set(HttpHeaders.rangeHeader, 'bytes=0-0')
       ..headers.set(HttpHeaders.acceptHeader, '*/*')
-      ..headers.set(
-        HttpHeaders.userAgentHeader,
-        'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126 Mobile Safari/537.36',
-      );
+      ..headers.set(HttpHeaders.userAgentHeader, defaultUserAgent);
     final response = await request.close().timeout(const Duration(seconds: 15));
     final contentRange = response.headers.value(HttpHeaders.contentRangeHeader);
     final rangeLength = contentLengthFromRange(contentRange);
@@ -162,6 +202,9 @@ class TwitterParser {
     // 它们页面上展示的下载列表，能直接拿到缩略图、标题、时长和各档视频链接。
     try {
       return await _parseFromAjaxSearch(tweetId, sourceUrl);
+    } on CloudflareChallengeException {
+      // 让界面去拉起内嵌浏览器过验证，验证完换个 cookie 再重试
+      rethrow;
     } catch (_) {
       throw TwitterParseException(
         firstError is TwitterParseException
@@ -176,6 +219,7 @@ class TwitterParser {
     String sourceUrl,
   ) async {
     Object? lastError;
+    CloudflareChallengeException? challenge;
     for (final provider in const [
       (
         endpoint: 'https://savetwitter.net/api/ajaxSearch',
@@ -197,10 +241,14 @@ class TwitterParser {
           tweetId: tweetId,
           sourceUrl: sourceUrl,
         );
+      } on CloudflareChallengeException catch (error) {
+        challenge ??= error;
+        lastError ??= error;
       } catch (error) {
         lastError ??= error;
       }
     }
+    if (challenge != null) throw challenge;
     throw lastError is TwitterParseException
         ? lastError
         : const TwitterParseException('解析站点暂时不可用，请稍后重试');
@@ -320,6 +368,7 @@ class TwitterParser {
     required String directUrl,
   }) async {
     Object? firstError;
+    CloudflareChallengeException? challenge;
     for (final provider in const [
       (
         endpoint: 'https://savetwitter.net/api/ajaxSearch',
@@ -337,10 +386,14 @@ class TwitterParser {
           tweetUrl: tweetUrl,
         );
         return parseSnapCdnResponse(result, directUrl: directUrl);
+      } on CloudflareChallengeException catch (error) {
+        challenge ??= error;
+        firstError ??= error;
       } catch (error) {
         firstError ??= error;
       }
     }
+    if (challenge != null) throw challenge;
     throw TwitterParseException(
       firstError is TwitterParseException
           ? firstError.message
@@ -353,8 +406,9 @@ class TwitterParser {
     required String referer,
     required String tweetUrl,
   }) async {
+    final endpointUri = Uri.parse(endpoint);
     final request = await _client
-        .postUrl(Uri.parse(endpoint))
+        .postUrl(endpointUri)
         .timeout(const Duration(seconds: 12));
     request.headers
       ..set(
@@ -364,16 +418,25 @@ class TwitterParser {
       ..set(HttpHeaders.acceptHeader, 'application/json')
       ..set('X-Requested-With', 'XMLHttpRequest')
       ..set(HttpHeaders.refererHeader, referer)
-      ..set(
-        HttpHeaders.userAgentHeader,
-        'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126 Mobile Safari/537.36',
-      );
+      ..set(HttpHeaders.userAgentHeader, defaultUserAgent);
+    final cookie = _cookiesByHost[endpointUri.host.toLowerCase()];
+    if (cookie != null && cookie.isNotEmpty) {
+      request.headers.set(HttpHeaders.cookieHeader, cookie);
+    }
     request.write(
       'q=${Uri.encodeQueryComponent(tweetUrl)}&lang=zh-cn&cftoken=',
     );
     final response = await request.close().timeout(const Duration(seconds: 25));
     final body = await utf8.decoder.bind(response).join();
     if (response.statusCode != HttpStatus.ok) {
+      if (response.headers.value('cf-mitigated') == 'challenge' ||
+          looksLikeChallenge(body)) {
+        throw CloudflareChallengeException(
+          '解析站点要求完成人机验证',
+          siteUrl: referer,
+          host: endpointUri.host.toLowerCase(),
+        );
+      }
       throw TwitterParseException('中转服务响应异常 (${response.statusCode})，请稍后重试');
     }
     final decoded = jsonDecode(body);
@@ -437,10 +500,7 @@ class TwitterParser {
         .timeout(const Duration(seconds: 12));
     request.headers
       ..set(HttpHeaders.acceptHeader, 'application/json')
-      ..set(
-        HttpHeaders.userAgentHeader,
-        'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126 Mobile Safari/537.36',
-      );
+      ..set(HttpHeaders.userAgentHeader, defaultUserAgent);
     final response = await request.close().timeout(const Duration(seconds: 20));
     final body = await utf8.decoder.bind(response).join();
     if (response.statusCode != HttpStatus.ok) {

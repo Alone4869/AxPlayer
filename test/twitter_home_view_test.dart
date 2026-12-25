@@ -1,6 +1,18 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:axplayer/src/twitter_home_view.dart';
+import 'package:axplayer/src/twitter_parser.dart';
+
+class _ChallengeParser extends TwitterParser {
+  @override
+  Future<TwitterVideoInfo> parse(String input) async {
+    throw const CloudflareChallengeException(
+      '解析站点要求完成人机验证',
+      siteUrl: 'https://savetwitter.net/zh-cn3',
+      host: 'savetwitter.net',
+    );
+  }
+}
 
 void main() {
   testWidgets('Twitter home shows URL input and usage guide', (tester) async {
@@ -12,6 +24,25 @@ void main() {
     expect(find.text('Twitter/X 推文 URL'), findsOneWidget);
     expect(find.text('解析视频'), findsOneWidget);
     expect(find.text('使用方法'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('offers in-app verification when the parse hits a challenge', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(home: TwitterHomeView(parser: _ChallengeParser())),
+    );
+
+    await tester.enterText(
+      find.byType(TextField),
+      'https://x.com/example/status/1790637656616943991',
+    );
+    await tester.pump(const Duration(milliseconds: 600));
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(find.text('解析站点要求完成人机验证'), findsOneWidget);
+    expect(find.text('去完成验证'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 }

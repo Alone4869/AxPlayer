@@ -2,13 +2,17 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import 'cloudflare_challenge_view.dart';
 import 'download_bridge.dart';
 import 'glass_surface.dart';
 import 'twitter_download_settings.dart';
 import 'twitter_parser.dart';
 
 class TwitterHomeView extends StatefulWidget {
-  const TwitterHomeView({super.key});
+  const TwitterHomeView({super.key, this.parser});
+
+  /// 测试时可替换成假的解析器。
+  final TwitterParser? parser;
 
   @override
   State<TwitterHomeView> createState() => _TwitterHomeViewState();
@@ -17,10 +21,11 @@ class TwitterHomeView extends StatefulWidget {
 class _TwitterHomeViewState extends State<TwitterHomeView> {
   final _urlController = TextEditingController();
   final _urlFocus = FocusNode();
-  final _parser = TwitterParser();
+  late final _parser = widget.parser ?? TwitterParser();
   Timer? _autoParseTimer;
   TwitterVideoInfo? _videoInfo;
   String? _error;
+  CloudflareChallengeException? _challenge;
   String? _lastParsedUrl;
   bool _loading = false;
   int _requestGeneration = 0;
@@ -80,6 +85,7 @@ class _TwitterHomeViewState extends State<TwitterHomeView> {
     setState(() {
       _videoInfo = null;
       _error = null;
+      _challenge = null;
       _lastParsedUrl = null;
       _loading = false;
     });
@@ -91,6 +97,7 @@ class _TwitterHomeViewState extends State<TwitterHomeView> {
     if (normalized == null) {
       setState(() {
         _error = '请输入有效的 Twitter/X 推文链接';
+        _challenge = null;
         _videoInfo = null;
       });
       return;
@@ -102,6 +109,7 @@ class _TwitterHomeViewState extends State<TwitterHomeView> {
     setState(() {
       _loading = true;
       _error = null;
+      _challenge = null;
       _videoInfo = null;
     });
     try {
@@ -113,11 +121,37 @@ class _TwitterHomeViewState extends State<TwitterHomeView> {
       setState(() {
         _lastParsedUrl = null;
         _error = error is TwitterParseException ? error.message : '解析失败，请稍后重试';
+        _challenge = error is CloudflareChallengeException ? error : null;
       });
     } finally {
       if (mounted && generation == _requestGeneration) {
         setState(() => _loading = false);
       }
+    }
+  }
+
+  /// 拉起内嵌浏览器让用户过 Cloudflare 验证，成功后把 cookie 交给解析器。
+  Future<bool> _openChallenge(CloudflareChallengeException challenge) async {
+    final cookie = await Navigator.of(context).push<String>(
+      MaterialPageRoute(
+        builder: (_) => CloudflareChallengeView(
+          siteUrl: challenge.siteUrl,
+          host: challenge.host,
+        ),
+      ),
+    );
+    if (cookie == null || cookie.isEmpty) return false;
+    _parser.applyChallengeCookies(host: challenge.host, cookieHeader: cookie);
+    return true;
+  }
+
+  Future<void> _verifyAndRetry(CloudflareChallengeException challenge) async {
+    final solved = await _openChallenge(challenge);
+    if (!mounted) return;
+    if (solved) {
+      await _parse(null, true);
+    } else {
+      setState(() => _error = '没有拿到验证凭据，可以再试一次');
     }
   }
 
@@ -212,8 +246,9 @@ class _TwitterHomeViewState extends State<TwitterHomeView> {
 
   Future<_ResolvedTwitterDownload?> _resolveDownload(
     TwitterVideoInfo info,
-    TwitterVideoVariant variant,
-  ) async {
+    TwitterVideoVariant variant, {
+    bool retried = false,
+  }) async {
     final dialogContext = Completer<BuildContext>();
     unawaited(
       showDialog<void>(
@@ -234,6 +269,13 @@ class _TwitterHomeViewState extends State<TwitterHomeView> {
       ),
     );
     final progressContext = await dialogContext.future;
+    var dialogClosed = false;
+    void closeProgressDialog() {
+      if (dialogClosed) return;
+      dialogClosed = true;
+      if (progressContext.mounted) Navigator.pop(progressContext);
+    }
+
     try {
       final url = _downloadRoute == TwitterDownloadRoute.direct
           ? variant.url
@@ -249,6 +291,12 @@ class _TwitterHomeViewState extends State<TwitterHomeView> {
         // download remains valid; the dialog will simply show an unknown size.
       }
       return _ResolvedTwitterDownload(url: url, contentLength: contentLength);
+    } on CloudflareChallengeException catch (challenge) {
+      closeProgressDialog();
+      if (!mounted || retried) return null;
+      final solved = await _openChallenge(challenge);
+      if (!solved || !mounted) return null;
+      return _resolveDownload(info, variant, retried: true);
     } catch (error) {
       if (!mounted) return null;
       final message = error is TwitterParseException
@@ -259,7 +307,7 @@ class _TwitterHomeViewState extends State<TwitterHomeView> {
       ).showSnackBar(SnackBar(content: Text('$message；可在设置中切回 X 官方直连')));
       return null;
     } finally {
-      if (progressContext.mounted) Navigator.pop(progressContext);
+      closeProgressDialog();
     }
   }
 
@@ -293,6 +341,9 @@ class _TwitterHomeViewState extends State<TwitterHomeView> {
               _ParseErrorCard(
                 message: _error!,
                 onRetry: () => _parse(null, true),
+                onVerify: _challenge == null
+                    ? null
+                    : () => _verifyAndRetry(_challenge!),
               ),
             if (!_loading && _videoInfo != null)
               _VideoResult(info: _videoInfo!, onDownload: _confirmDownload),
@@ -427,10 +478,17 @@ class _ParsingCard extends StatelessWidget {
 }
 
 class _ParseErrorCard extends StatelessWidget {
-  const _ParseErrorCard({required this.message, required this.onRetry});
+  const _ParseErrorCard({
+    required this.message,
+    required this.onRetry,
+    this.onVerify,
+  });
 
   final String message;
   final VoidCallback onRetry;
+
+  /// 命中 Cloudflare 验证时给一个入口，去内嵌浏览器里过验证
+  final VoidCallback? onVerify;
 
   @override
   Widget build(BuildContext context) {
@@ -442,7 +500,22 @@ class _ParseErrorCard extends StatelessWidget {
         children: [
           Icon(Icons.error_outline_rounded, color: colors.error),
           const SizedBox(width: 12),
-          Expanded(child: Text(message)),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(message),
+                if (onVerify != null) ...[
+                  const SizedBox(height: 10),
+                  FilledButton.tonalIcon(
+                    onPressed: onVerify,
+                    icon: const Icon(Icons.verified_user_outlined, size: 18),
+                    label: const Text('去完成验证'),
+                  ),
+                ],
+              ],
+            ),
+          ),
           TextButton(onPressed: onRetry, child: const Text('重试')),
         ],
       ),
