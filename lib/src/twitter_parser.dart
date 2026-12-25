@@ -564,16 +564,38 @@ class TwitterParser {
     request.headers
       ..set(HttpHeaders.acceptHeader, 'application/json')
       ..set(HttpHeaders.userAgentHeader, defaultUserAgent);
+    final cookie = _cookiesByHost[uri.host.toLowerCase()];
+    if (cookie != null && cookie.isNotEmpty) {
+      request.headers.set(HttpHeaders.cookieHeader, cookie);
+    }
     final response = await request.close().timeout(const Duration(seconds: 8));
     final body = await utf8.decoder
         .bind(response)
         .join()
         .timeout(const Duration(seconds: 8));
     if (response.statusCode != HttpStatus.ok) {
+      // fxtwitter 同样挂在 Cloudflare 后面，被限流或判定为自动化时返回的就是
+      // 403 + 挑战页；之前这里只报"响应异常"，界面拿不到验证入口。
+      if (response.headers.value('cf-mitigated') == 'challenge' ||
+          looksLikeChallenge(body)) {
+        throw CloudflareChallengeException(
+          '解析接口要求完成人机验证',
+          siteUrl: uri.toString(),
+          host: uri.host.toLowerCase(),
+        );
+      }
       throw TwitterParseException(
         response.statusCode == HttpStatus.notFound
             ? '没有找到该推文，可能已删除或不是公开推文'
             : '解析服务响应异常 (${response.statusCode})',
+      );
+    }
+    // 少数挑战页以 200 返回 HTML，先认出来，别让 jsonDecode 报成"数据异常"
+    if (looksLikeChallenge(body)) {
+      throw CloudflareChallengeException(
+        '解析接口要求完成人机验证',
+        siteUrl: uri.toString(),
+        host: uri.host.toLowerCase(),
       );
     }
     final decoded = jsonDecode(body);

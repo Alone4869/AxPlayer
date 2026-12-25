@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:axplayer/src/twitter_parser.dart';
@@ -173,4 +175,189 @@ void main() {
     expect(TwitterParser.contentLengthFromRange('bytes */*'), isNull);
     expect(TwitterParser.contentLengthFromRange(null), isNull);
   });
+
+  test('asks for verification when the JSON API is challenged', () async {
+    final client = _FakeHttpClient((method, uri, headers) {
+      if (method == 'GET') {
+        return _FakeResponse(
+          403,
+          '<html><head><title>Just a moment...</title></head>'
+          '<body><div id="challenge-platform"></div></body></html>',
+          _FakeHeaders({'cf-mitigated': 'challenge'}),
+        );
+      }
+      return _FakeResponse(403, 'forbidden', _FakeHeaders());
+    });
+    final parser = TwitterParser(client: client);
+
+    await expectLater(
+      parser.parse('https://x.com/example/status/1790637656616943991'),
+      throwsA(
+        isA<CloudflareChallengeException>()
+            .having((error) => error.host, 'host', 'api.fxtwitter.com')
+            .having(
+              (error) => error.siteUrl,
+              'siteUrl',
+              contains('api.fxtwitter.com/status/1790637656616943991'),
+            ),
+      ),
+    );
+    parser.close();
+  });
+
+  test('sends stored challenge cookies to the JSON API', () async {
+    final client = _FakeHttpClient((method, uri, headers) {
+      final cookie = headers.value(HttpHeaders.cookieHeader) ?? '';
+      if (method == 'GET' && cookie.contains('cf_clearance=ok')) {
+        return _FakeResponse(200, jsonEncode(_fxPayload()), _FakeHeaders());
+      }
+      return _FakeResponse(
+        403,
+        '<title>Just a moment...</title>',
+        _FakeHeaders({'cf-mitigated': 'challenge'}),
+      );
+    });
+    final parser = TwitterParser(client: client);
+    parser.applyChallengeCookies(
+      host: 'api.fxtwitter.com',
+      cookieHeader: 'cf_clearance=ok',
+    );
+
+    final info = await parser.parse(
+      'https://x.com/example/status/1790637656616943991',
+    );
+
+    expect(info.media.single.variants, hasLength(1));
+    expect(client.urls.first.host, 'api.fxtwitter.com');
+    expect(client.cookieHeaders.first, contains('cf_clearance=ok'));
+    parser.close();
+  });
+}
+
+Map<String, dynamic> _fxPayload() => {
+  'tweet': {
+    'id': '1790637656616943991',
+    'url': 'https://x.com/example/status/1790637656616943991',
+    'text': 'Video tweet',
+    'author': {
+      'name': 'Example',
+      'screen_name': 'example',
+      'avatar_url': 'https://example.com/avatar.jpg',
+    },
+    'media': {
+      'all': [
+        {
+          'id': 'video-1',
+          'type': 'video',
+          'thumbnail_url': 'https://example.com/thumb.jpg',
+          'duration': 12.5,
+          'formats': [
+            {
+              'url': 'https://video.twimg.com/vid/272x270/low.mp4',
+              'bitrate': 288000,
+              'container': 'mp4',
+            },
+          ],
+        },
+      ],
+    },
+  },
+};
+
+class _FakeHeaders implements HttpHeaders {
+  _FakeHeaders([Map<String, String>? initial]) {
+    if (initial != null) values.addAll(initial);
+  }
+
+  final Map<String, String> values = {};
+
+  @override
+  void set(String name, Object value, {bool preserveHeaderCase = false}) {
+    values[name.toLowerCase()] = '$value';
+  }
+
+  @override
+  String? value(String name) => values[name.toLowerCase()];
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeResponse extends Stream<List<int>> implements HttpClientResponse {
+  _FakeResponse(this.statusCode, this.body, this.headers);
+
+  @override
+  final int statusCode;
+
+  final String body;
+
+  @override
+  final _FakeHeaders headers;
+
+  @override
+  StreamSubscription<List<int>> listen(
+    void Function(List<int> event)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) {
+    return Stream<List<int>>.value(utf8.encode(body)).listen(
+      onData,
+      onError: onError,
+      onDone: onDone,
+      cancelOnError: cancelOnError,
+    );
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeRequest implements HttpClientRequest {
+  _FakeRequest(this.headers, this._respond);
+
+  @override
+  final _FakeHeaders headers;
+
+  final _FakeResponse Function() _respond;
+
+  @override
+  Future<HttpClientResponse> close() async => _respond();
+
+  @override
+  void write(Object? object) {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeHttpClient implements HttpClient {
+  _FakeHttpClient(this.handler);
+
+  final _FakeResponse Function(String method, Uri uri, _FakeHeaders headers)
+  handler;
+
+  final List<Uri> urls = [];
+  final List<String> cookieHeaders = [];
+
+  Future<HttpClientRequest> _request(String method, Uri url) async {
+    urls.add(url);
+    final headers = _FakeHeaders();
+    return _FakeRequest(headers, () {
+      cookieHeaders.add(headers.value(HttpHeaders.cookieHeader) ?? '');
+      return handler(method, url, headers);
+    });
+  }
+
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) => _request('GET', url);
+
+  @override
+  Future<HttpClientRequest> postUrl(Uri url) => _request('POST', url);
+
+  @override
+  void close({bool force = false}) {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
