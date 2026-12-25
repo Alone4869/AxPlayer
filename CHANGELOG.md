@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented here. Versions follow Semantic Versioning; the `+N` suffix in `pubspec.yaml` is the monotonically increasing Android build number.
 
+## 2.0.3 - 2026-12-25
+
+- Add a parse endpoint order setting under 设置 → 功能设置 → 解析接口顺序: drag the handles to reorder fxtwitter, savetwitter and snapvid, reset to the default order, and the chosen order is used by every parse and by the SnapCDN relay lookup. Endpoints that cleared a Cloudflare challenge during the current session are temporarily moved ahead within that order.
+- The hint under the parse button now shows the configured order instead of the built-in one.
+
 ## 2.0.2 - 2026-12-25
 
 - Restore X/Twitter parsing when the JSON APIs are unreachable: fall back to the `ajaxSearch` results of savetwitter and snapvid, which carry the thumbnail, tweet text, length and every MP4 variant, and accept the `/i/web/status/` and `/statuses/` link shapes.
