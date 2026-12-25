@@ -45,6 +45,12 @@ android {
     }
 
     buildTypes {
+        // Debug 与 release 共存：换一个 applicationId，连同 debug 签名一起
+        // 让它和 GitHub 上发布的正式包互不覆盖（同包名换签名会装不上）。
+        debug {
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-debug"
+        }
         release {
             signingConfig = signingConfigs.getByName(
                 if (hasReleaseSigning) "release" else "debug",

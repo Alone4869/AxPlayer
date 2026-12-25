@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Debug 版与正式包共存，桌面名字区分开 -->
+    <string name="app_name">AxPlayer Debug</string>
+</resources>
